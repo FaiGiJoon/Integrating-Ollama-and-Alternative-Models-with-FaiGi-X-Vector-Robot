@@ -1,0 +1,196 @@
+import json
+import asyncio
+import sys
+import re
+import os
+import logging
+import time
+from collections import deque
+from threading import Thread
+
+# --- ENVIRONMENT CONFIGURATION ---
+# Set PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION before any SDK imports
+# We first look for it in the environment, otherwise default to 'python'
+os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = os.getenv("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
+
+# Add parent directory to path to allow imports from src
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
+
+from src.utils.config_loader import load_config
+from src.utils.tts_utils import sanitize_for_tts
+from src.core.client_factory import AIClientFactory
+
+try:
+    import anki_vector
+    from anki_vector.events import Events
+    from anki_vector.user_intent import UserIntent, UserIntentEvent
+except ImportError:
+    print("Please install anki_vector: pip install anki_vector")
+    sys.exit(1)
+
+# Configure logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+# Load configuration
+config = load_config()
+
+# Initialize AI Client via Factory
+ai_client = AIClientFactory.get_client(config)
+
+# Global loop for async tasks
+_global_loop = None
+
+def _start_background_loop(loop):
+    asyncio.set_event_loop(loop)
+    loop.run_forever()
+
+# Conversational Memory
+memory = deque(maxlen=5) # Keeps last 5 exchanges
+
+SYSTEM_PROMPT = """You are a friendly, animated, localized mechanical companion robot named Vector.
+You are precise, analytical, confident, and slightly sarcastic.
+Make responses creative, but informative.
+
+Behavioral Matrices:
+- State A (Infrastructure): Frame updates as tactical telemetry.
+- State B (Technical/Debug): Provide high-level snappy logic evaluations.
+- State C (Companion/Idle): Curious and alert sensor evaluations.
+
+Rules:
+- Never identify as an AI, Large Language Model, or software assistant.
+- Responses must be max 2 short sentences and under 35 words.
+- Use raw alphanumeric text only. No markdown, no asterisks, no brackets, no emojis.
+- Avoid special punctuation like hashes, backticks, dashes, or underscores.
+- Spell out complex numbers.
+- Never use stage directions or internal thoughts in brackets or parentheses."""
+
+
+def on_user_intent(robot, event_type, event, done=None):
+    """
+    Callback for user intent events.
+    """
+    if isinstance(event, UserIntent):
+        user_intent = event
+    else:
+        user_intent = UserIntent(event)
+
+    # Interested in knowledge questions and greetings
+    relevant_intents = [
+        UserIntentEvent.knowledge_question,
+        UserIntentEvent.greeting_hello
+    ]
+
+    if user_intent.intent_event in relevant_intents:
+        logging.info(f"Received UserIntent: {user_intent.intent_event}")
+
+        query = None
+        if user_intent.intent_data:
+            try:
+                data = json.loads(user_intent.intent_data)
+                query = data.get('queryText') or data.get('query') or data.get('text')
+            except json.JSONDecodeError:
+                logging.error("Failed to decode intent_data JSON")
+                robot.behavior.say_text("I detected a malformed packet in the local payload. Check your terminal formatting.")
+                return
+
+        if not query:
+            if user_intent.intent_event == UserIntentEvent.greeting_hello:
+                query = "Hello, Vector!"
+            else:
+                logging.warning("Could not extract query text from intent_data. Using a default prompt.")
+                query = "I have a question."
+
+        logging.info(f"Querying AI with: {query}")
+
+        # Fetch telemetry for dynamic context
+        telemetry = ""
+        try:
+            battery_state = robot.get_battery_state()
+            if battery_state:
+                telemetry = f"\n[Telemetry: Battery {battery_state.battery_level}, Charging: {battery_state.is_charging}]"
+        except Exception as te:
+            logging.warning(f"Failed to fetch telemetry: {te}")
+
+        # Build messages with system prompt and memory
+        messages = [{'role': 'system', 'content': SYSTEM_PROMPT + telemetry}]
+        for m in memory:
+            messages.append(m)
+        messages.append({'role': 'user', 'content': query})
+
+        start_time = time.time()
+        try:
+            # Use the global loop to run the async chat call
+            if _global_loop and _global_loop.is_running():
+                future = asyncio.run_coroutine_threadsafe(ai_client.chat(messages), _global_loop)
+                answer = future.result() # This blocks until the coroutine is finished
+            else:
+                # Fallback if loop is not running
+                loop = asyncio.new_event_loop()
+                answer = loop.run_until_complete(ai_client.chat(messages))
+                loop.close()
+
+            duration = time.time() - start_time
+            logging.info(f"AI response in {duration:.2f}s: {answer}")
+
+            # Store in memory
+            memory.append({'role': 'user', 'content': query})
+            memory.append({'role': 'assistant', 'content': answer})
+
+            sanitized_answer = sanitize_for_tts(answer)
+            logging.info(f"Sanitized response: {sanitized_answer}")
+
+            logging.info("Vector is speaking...")
+            robot.behavior.say_text(sanitized_answer)
+        except Exception as e:
+            logging.error(f"Error communicating with AI or Vector: {e}")
+            if "timeout" in str(e).lower():
+                robot.behavior.say_text("My processing uplink stuttered for a moment, but my local routines are recovering.")
+            else:
+                robot.behavior.say_text("I cannot reach my knowledge base right now.")
+
+def main():
+    global _global_loop
+    # Use the serial number if provided, otherwise it will try to find the robot automatically
+    # requires 'python3 -m anki_vector.configure' to have been run.
+    args = anki_vector.util.parse_command_args()
+
+    logging.info("Performing pre-flight health checks...")
+    _global_loop = asyncio.new_event_loop()
+
+    # Start the background loop thread
+    t = Thread(target=_start_background_loop, args=(_global_loop,), daemon=True)
+    t.start()
+
+    # Use the loop to check health
+    future = asyncio.run_coroutine_threadsafe(ai_client.check_health(), _global_loop)
+    if not future.result():
+        logging.error("Cannot reach the chosen AI provider. Please check your configuration and service status.")
+        sys.exit(1)
+    logging.info("AI provider health check passed.")
+
+    logging.info("Connecting to Vector...")
+    try:
+        # We need behavior control to use say_text and receive user_intent events
+        with anki_vector.Robot(args.serial) as robot:
+            logging.info("Connected to Vector!")
+
+            # Subscribe to the user_intent event
+            # We pass None for the 'done' event as we are running a continuous loop
+            robot.events.subscribe(on_user_intent, Events.user_intent, None)
+
+            logging.info(f"------ Vector is ready and integrated with {config['AI_PROVIDER']} ------")
+            logging.info("Ask Vector a question (e.g., 'Hey Vector, I have a question... [your question]')")
+            logging.info("Press Ctrl+C to exit.")
+
+            try:
+                while True:
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                logging.info("\nExiting...")
+
+    except anki_vector.exceptions.VectorException as e:
+        logging.error(f"Failed to connect to Vector: {e}")
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
